@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -6,6 +6,7 @@ import {
   FileJson,
   FileSpreadsheet,
   FileText,
+  Image as ImageIcon,
   Loader2,
   RotateCcw,
   Upload,
@@ -48,7 +49,26 @@ const JSON_EXAMPLE = JSON.stringify(
   2
 );
 
-const ACCEPTED_FILES = '.xlsx,.xls,.csv,.tsv,.txt,.docx,.json,.md';
+const ACCEPTED_FILES =
+  'image/*,.png,.jpg,.jpeg,.webp,.bmp,.gif,.xlsx,.xls,.csv,.tsv,.txt,.docx,.json,.md';
+
+function extractFileFromClipboard(data: DataTransfer | null): File | null {
+  if (!data) return null;
+  // Prefer clipboardData.items for screenshots (Win+Shift+S, Zalo, Chrome Copy Image)
+  if (data.items && data.items.length > 0) {
+    for (let i = 0; i < data.items.length; i++) {
+      const item = data.items[i];
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+  }
+  if (data.files && data.files.length > 0) {
+    return data.files[0];
+  }
+  return null;
+}
 
 export function ImportModal({
   open,
@@ -62,40 +82,123 @@ export function ImportModal({
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [copied, setCopied] = useState(false);
 
-  // File import state
+  // File / Image OCR import state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isReadingFile, setIsReadingFile] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState<{ pct: number; label: string } | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
+  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  const [ocrText, setOcrText] = useState('');
+  const [ocrUnitTitle, setOcrUnitTitle] = useState('Từ vựng từ ảnh');
+  const [isImageSource, setIsImageSource] = useState(false);
   const [fileParsed, setFileParsed] = useState<{ items: VocabItem[]; errors: string[] }>({
     items: [],
     errors: [],
   });
+
+  // Cleanup object URL on unmount or replacement
+  useEffect(() => {
+    return () => {
+      if (imagePreviewUrl) {
+        URL.revokeObjectURL(imagePreviewUrl);
+      }
+    };
+  }, [imagePreviewUrl]);
+
+  // Listen for Ctrl+V file/image paste anywhere while modal is open
+  useEffect(() => {
+    if (!open) return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const file = extractFileFromClipboard(e.clipboardData);
+      if (file) {
+        e.preventDefault();
+        void processFile(file);
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [open]);
 
   const textParsed = useMemo(() => {
     if (!rawText.trim()) return { items: [], errors: [] };
     return tab === 'json' ? parseJsonVocab(rawText) : parseTextVocab(rawText);
   }, [rawText, tab]);
 
-  const activeParsed = tab === 'file' ? fileParsed : textParsed;
+  // Live re-parse when user edits OCR text extracted from an image
+  const ocrLiveParsed = useMemo(() => {
+    if (!isImageSource || !ocrText.trim()) return null;
+    return parseTextVocab(ocrText, ocrUnitTitle);
+  }, [isImageSource, ocrText, ocrUnitTitle]);
+
+  const activeParsed =
+    tab === 'file' ? (ocrLiveParsed ?? fileParsed) : textParsed;
 
   if (!open) return null;
 
-  const processFile = async (file: File) => {
-    setIsReadingFile(true);
-    setFileName(file.name);
-    const result = await parseUploadedFile(file);
-    setFileParsed({ items: result.items, errors: result.errors });
-    setTab('file');
-    setIsReadingFile(false);
+  const clearFileState = () => {
+    if (imagePreviewUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+    }
+    setImagePreviewUrl(null);
+    setFileName(null);
+    setOcrText('');
+    setIsImageSource(false);
+    setOcrProgress(null);
+    setFileParsed({ items: [], errors: [] });
   };
+
+  async function processFile(file: File) {
+    const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+    const isImg =
+      (file.type && file.type.startsWith('image/')) ||
+      ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'].includes(ext);
+
+    const displayName =
+      file.name && file.name !== 'image.png'
+        ? file.name
+        : isImg
+        ? `anh-dan-${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.png`
+        : 'file';
+
+    setTab('file');
+    setIsReadingFile(true);
+    setFileName(displayName);
+    setIsImageSource(isImg);
+    setOcrText('');
+    setFileParsed({ items: [], errors: [] });
+
+    if (imagePreviewUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+    }
+    if (isImg) {
+      setImagePreviewUrl(URL.createObjectURL(file));
+      setOcrUnitTitle(
+        displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Từ vựng từ ảnh'
+      );
+      setOcrProgress({ pct: 5, label: 'Đang chuẩn bị quét chữ trong ảnh...' });
+    } else {
+      setImagePreviewUrl(null);
+      setOcrProgress(null);
+    }
+
+    const result = await parseUploadedFile(file, (pct, label) => {
+      setOcrProgress({ pct, label });
+    });
+
+    if (result.isImage) {
+      setOcrText(result.previewText || '');
+    }
+    setFileParsed({ items: result.items, errors: result.errors });
+    setIsReadingFile(false);
+    setOcrProgress(null);
+  }
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
       void processFile(file);
     }
-    // Reset input so re-selecting the same file works
     e.target.value = '';
   };
 
@@ -106,14 +209,6 @@ export function ImportModal({
     const file = e.dataTransfer.files?.[0];
     if (file) {
       void processFile(file);
-    }
-  };
-
-  const handlePasteAny = (e: React.ClipboardEvent) => {
-    const files = e.clipboardData?.files;
-    if (files && files.length > 0) {
-      e.preventDefault();
-      void processFile(files[0]);
     }
   };
 
@@ -133,11 +228,6 @@ export function ImportModal({
     setRawText(tab === 'json' ? JSON_EXAMPLE : QUICK_IMPORT_TEMPLATE);
   };
 
-  const clearFileState = () => {
-    setFileName(null);
-    setFileParsed({ items: [], errors: [] });
-  };
-
   const handleSubmit = () => {
     if (activeParsed.items.length === 0) return;
     onImport(activeParsed.items, importMode);
@@ -152,17 +242,16 @@ export function ImportModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="import-modal-title"
-      onPaste={handlePasteAny}
     >
       <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[#DCE4E6] bg-white shadow-xl animate-fade-slide">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#EDF1F2] px-5 py-4 sm:px-6">
           <div>
             <h2 id="import-modal-title" className="text-lg font-bold text-[#142022]">
-              Nhập từ vựng từ file hoặc dán trực tiếp
+              Nhập từ vựng từ ảnh, file hoặc dán trực tiếp
             </h2>
             <p className="mt-0.5 text-xs text-[#64787C]">
-              Dán file (Ctrl+V), kéo thả hoặc chọn file — web tự động đọc và sinh đề cương + trắc nghiệm.
+              Dán ảnh chụp màn hình (PNG/JPG) bằng Ctrl+V, kéo thả file Excel/Word/CSV/TXT/JSON để web tự tách từ.
             </p>
           </div>
           <button
@@ -188,7 +277,7 @@ export function ImportModal({
                 }`}
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" />
-                <span>Tải / Dán file</span>
+                <span>Ảnh & File</span>
               </button>
               <button
                 type="button"
@@ -241,16 +330,16 @@ export function ImportModal({
                 }}
                 onDragLeave={() => setIsDragging(false)}
                 onDrop={handleDrop}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => !isReadingFile && fileInputRef.current?.click()}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (!isReadingFile && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault();
                     fileInputRef.current?.click();
                   }
                 }}
-                className={`flex min-h-[190px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-8 text-center transition-colors ${
+                className={`flex min-h-[175px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-7 text-center transition-colors ${
                   isDragging
                     ? 'border-[#0F766E] bg-[#E6F5F3]'
                     : 'border-[#C6D5D8] bg-[#F7FAFA] hover:border-[#0F766E] hover:bg-[#F0FAF8]'
@@ -265,30 +354,43 @@ export function ImportModal({
                 />
 
                 {isReadingFile ? (
-                  <>
-                    <Loader2 className="h-9 w-9 animate-spin text-[#0F766E]" />
+                  <div className="w-full max-w-md">
+                    <Loader2 className="mx-auto h-8 w-8 animate-spin text-[#0F766E]" />
                     <p className="mt-3 text-sm font-semibold text-[#142022]">
-                      Đang đọc và xử lý file {fileName}...
+                      {ocrProgress?.label || `Đang đọc và xử lý ${fileName}...`}
                     </p>
-                  </>
+                    {ocrProgress && (
+                      <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#DCE6E7]">
+                        <div
+                          className="h-full rounded-full bg-[#0F766E] transition-all duration-200"
+                          style={{ width: `${ocrProgress.pct}%` }}
+                        />
+                      </div>
+                    )}
+                    <p className="mt-2 text-xs text-[#64787C]">
+                      Lần đầu quét ảnh sẽ tải bộ nhận diện Anh–Việt miễn phí (khoảng vài giây).
+                    </p>
+                  </div>
                 ) : (
                   <>
-                    <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E6F5F3] text-[#0F766E]">
-                      <Upload className="h-6 w-6" />
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#E6F5F3] text-[#0F766E]">
+                        <Upload className="h-5 w-5" />
+                      </span>
+                      <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#FFF4EE] text-[#C2592B]">
+                        <ImageIcon className="h-5 w-5" />
+                      </span>
+                    </div>
                     <p className="mt-3 text-base font-bold text-[#142022]">
-                      Nhấn chọn file, kéo thả hoặc bấm Ctrl+V để dán file
+                      Bấm Ctrl+V dán ảnh/file, kéo thả hoặc nhấn chọn
                     </p>
-                    <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#5B7074]">
-                      Hỗ trợ <strong className="text-[#1E2F33]">Excel (.xlsx, .xls)</strong>,{' '}
-                      <strong className="text-[#1E2F33]">CSV / TSV</strong>,{' '}
-                      <strong className="text-[#1E2F33]">Word (.docx)</strong>,{' '}
-                      <strong className="text-[#1E2F33]">TXT</strong> và{' '}
-                      <strong className="text-[#1E2F33]">JSON</strong>. Tự nhận diện dòng tiêu đề tiếng Việt hoặc tiếng Anh.
+                    <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#5B7074]">
+                      Hỗ trợ <strong className="text-[#C2592B]">ảnh PNG, JPG, JPEG, WebP</strong> (tự động quét chữ OCR miễn phí ngay trên trình duyệt) và file{' '}
+                      <strong className="text-[#1E2F33]">Excel (.xlsx/.xls), CSV/TSV, Word (.docx), TXT, JSON</strong>.
                     </p>
                     {fileName && (
                       <div
-                        className="mt-4 inline-flex items-center gap-2 rounded-xl border border-[#99D5CE] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B5D56]"
+                        className="mt-3.5 inline-flex items-center gap-2 rounded-xl border border-[#99D5CE] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B5D56]"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <span className="max-w-[260px] truncate">{fileName}</span>
@@ -306,12 +408,46 @@ export function ImportModal({
                 )}
               </div>
 
+              {/* Image Preview + Editable OCR Result */}
+              {isImageSource && imagePreviewUrl && (
+                <div className="grid grid-cols-1 gap-4 rounded-2xl border border-[#E2E8E9] bg-[#FAFBFB] p-4 sm:grid-cols-3">
+                  <div className="flex flex-col gap-2">
+                    <span className="text-xs font-semibold text-[#526569]">Ảnh bạn vừa dán</span>
+                    <img
+                      src={imagePreviewUrl}
+                      alt="Ảnh danh sách từ vựng"
+                      className="max-h-44 w-full rounded-xl border border-[#DCE4E6] bg-white object-contain"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-2 sm:col-span-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="ocr-edit-box" className="text-xs font-semibold text-[#142022]">
+                        Văn bản quét từ ảnh (sửa tay nhanh nếu OCR đọc nhầm ký tự)
+                      </label>
+                    </div>
+                    <textarea
+                      id="ocr-edit-box"
+                      value={ocrText}
+                      onChange={(e) => setOcrText(e.target.value)}
+                      rows={6}
+                      placeholder={
+                        isReadingFile
+                          ? 'Đang quét chữ từ ảnh...'
+                          : 'Nội dung sau khi quét sẽ hiện ở đây — bạn có thể chỉnh lại dạng: từ | nghĩa tiếng Việt'
+                      }
+                      className="w-full rounded-xl border border-[#D4DFE1] bg-white p-3 font-mono text-xs leading-relaxed text-[#142022] focus:border-[#0F766E] focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-xl bg-[#F4F8F8] p-3.5 text-xs leading-relaxed text-[#33464A]">
-                <p className="font-semibold text-[#142022]">Mẹo để web tự tách cột chuẩn nhất:</p>
+                <p className="font-semibold text-[#142022]">Mẹo để đọc ảnh & file chuẩn nhất:</p>
                 <p className="mt-1">
-                  Với file Excel/CSV, có thể đặt dòng tiêu đề như{' '}
-                  <code className="font-mono text-[#0F766E]">Unit | Word | POS | IPA | Meaning | Example | Translation | Definition</code>{' '}
-                  hoặc chỉ cần 2 cột <code className="font-mono text-[#0F766E]">Từ | Nghĩa</code> — web sẽ tự động ghép đúng trường.
+                  Với ảnh chụp bảng từ vựng, hãy chụp rõ nét, không nghiêng; web tự nhận các dạng dòng như{' '}
+                  <code className="font-mono text-[#0F766E]">word - nghĩa</code>,{' '}
+                  <code className="font-mono text-[#0F766E]">word (v.) /ipa/ nghĩa</code> hoặc{' '}
+                  <code className="font-mono text-[#0F766E]">Từ | Nghĩa</code>.
                 </p>
               </div>
             </div>
@@ -322,7 +458,7 @@ export function ImportModal({
                 {tab === 'text' ? (
                   <>
                     <p className="font-semibold text-[#142022]">
-                      Mỗi dòng 1 từ vựng (phân tách bằng <code className="font-mono text-[#0F766E]">|</code>, <code className="font-mono text-[#0F766E]">Tab</code>, <code className="font-mono text-[#0F766E]">;</code>, dấu phẩy hoặc <code className="font-mono text-[#0F766E]">:</code>). Bạn cũng có thể bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán thẳng file vào đây!
+                      Mỗi dòng 1 từ vựng (phân tách bằng <code className="font-mono text-[#0F766E]">|</code>, <code className="font-mono text-[#0F766E]">Tab</code>, <code className="font-mono text-[#0F766E]">;</code>, <code className="font-mono text-[#0F766E]">-</code> hoặc <code className="font-mono text-[#0F766E]">:</code>). Bạn cũng có thể bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán thẳng ảnh PNG/JPG hoặc file vào đây!
                     </p>
                     <p className="mt-1">
                       <strong>Cách nhanh (2 cột):</strong>{' '}

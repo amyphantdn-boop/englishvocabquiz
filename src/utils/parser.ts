@@ -1,6 +1,9 @@
 import * as XLSX from 'xlsx';
 import mammoth from 'mammoth';
+import { createWorker } from 'tesseract.js';
 import { VocabItem } from '../types/vocab';
+
+export type ParseProgressCallback = (percent: number, label: string) => void;
 
 export interface ParseResult {
   items: VocabItem[];
@@ -10,6 +13,7 @@ export interface ParseResult {
 export interface ParseFileResult extends ParseResult {
   sourceLabel: string;
   previewText?: string;
+  isImage?: boolean;
 }
 
 function slugifyUnit(title: string): string {
@@ -289,10 +293,57 @@ function detectDelimiter(lines: string[]): string | null {
   return best?.delim ?? null;
 }
 
+function stripLeadingBullet(line: string): string {
+  return line.replace(/^\s*(?:\d+[.)]\s*|[-*•▪◦]\s+)/, '').trim();
+}
+
+function tryParseOcrVocabLine(line: string): Partial<Record<FieldKey, string>> | null {
+  const cleaned = stripLeadingBullet(line);
+  // Pattern 1: "word (v.) /ipa/ meaning" or "word (n) meaning"
+  const parenMatch = cleaned.match(
+    /^([A-Za-z][A-Za-z\s'-]{0,35}?)\s*\(([^)]{1,15})\)\s*(\/[^/]+\/)?\s*(?:[-–—:]\s*)?(.+)$/
+  );
+  if (parenMatch) {
+    return {
+      word: parenMatch[1].trim(),
+      partOfSpeech: parenMatch[2].trim(),
+      ipa: parenMatch[3]?.trim() || '—',
+      meaningVi: parenMatch[4].trim(),
+    };
+  }
+
+  // Pattern 2: "word /ipa/ meaning"
+  const ipaMatch = cleaned.match(
+    /^([A-Za-z][A-Za-z\s'-]{0,35}?)\s+(\/[^/]+\/)\s*(?:[-–—:]\s*)?(.+)$/
+  );
+  if (ipaMatch) {
+    return {
+      word: ipaMatch[1].trim(),
+      ipa: ipaMatch[2].trim(),
+      meaningVi: ipaMatch[3].trim(),
+    };
+  }
+
+  // Pattern 3: multi-space columns (common OCR output from tables)
+  const spaceCols = cleaned.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
+  if (spaceCols.length >= 2) {
+    if (spaceCols.length === 2) {
+      return { word: spaceCols[0], meaningVi: spaceCols[1] };
+    }
+    return {
+      word: spaceCols[0],
+      partOfSpeech: spaceCols[1],
+      meaningVi: spaceCols.slice(2).join(' '),
+    };
+  }
+
+  return null;
+}
+
 export function parseTextVocab(rawText: string, defaultUnitTitle = 'Bộ từ tự nhập'): ParseResult {
   const lines = rawText
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => stripLeadingBullet(l.trim()))
     .filter((l) => l.length > 0 && !l.startsWith('#'));
 
   if (lines.length === 0) {
@@ -305,32 +356,53 @@ export function parseTextVocab(rawText: string, defaultUnitTitle = 'Bộ từ t�
     return parseRowsToVocab(rows, defaultUnitTitle);
   }
 
-  // Fallback for "word: meaning" or "word - meaning"
-  const rows: string[][] = [];
+  // Fallback for "word: meaning", "word - meaning", and textbook/OCR formats
+  const items: VocabItem[] = [];
   const errors: string[] = [];
 
   lines.forEach((line, index) => {
     const colonIdx = line.indexOf(':');
     const dashMatch = line.match(/\s[-–—]\s/);
     if (colonIdx > 0) {
-      rows.push([line.slice(0, colonIdx).trim(), line.slice(colonIdx + 1).trim()]);
-    } else if (dashMatch && dashMatch.index !== undefined) {
-      rows.push([
-        line.slice(0, dashMatch.index).trim(),
-        line.slice(dashMatch.index + dashMatch[0].length).trim(),
-      ]);
-    } else {
-      errors.push(
-        `Dòng ${index + 1}: Không nhận diện được dấu phân cách (| , tab, ;, dấu phẩy hoặc dấu :). Bỏ qua "${line.slice(0, 40)}".`
+      const built = buildVocabItem(
+        { word: line.slice(0, colonIdx).trim(), meaningVi: line.slice(colonIdx + 1).trim() },
+        defaultUnitTitle,
+        index
       );
+      if (built) {
+        items.push(built);
+        return;
+      }
+    } else if (dashMatch && dashMatch.index !== undefined) {
+      const built = buildVocabItem(
+        {
+          word: line.slice(0, dashMatch.index).trim(),
+          meaningVi: line.slice(dashMatch.index + dashMatch[0].length).trim(),
+        },
+        defaultUnitTitle,
+        index
+      );
+      if (built) {
+        items.push(built);
+        return;
+      }
+    } else {
+      const ocrFields = tryParseOcrVocabLine(line);
+      if (ocrFields) {
+        const built = buildVocabItem(ocrFields, defaultUnitTitle, index);
+        if (built) {
+          items.push(built);
+          return;
+        }
+      }
     }
+
+    errors.push(
+      `Dòng ${index + 1}: Chưa tách được từ & nghĩa — thử thêm dấu | hoặc - ở giữa. ("${line.slice(0, 42)}")`
+    );
   });
 
-  const parsed = rows.length > 0 ? parseRowsToVocab(rows, defaultUnitTitle) : { items: [], errors: [] };
-  return {
-    items: parsed.items,
-    errors: [...errors, ...parsed.errors],
-  };
+  return { items, errors };
 }
 
 export function parseJsonVocab(rawJson: string): ParseResult {
@@ -418,12 +490,100 @@ export function parseJsonVocab(rawJson: string): ParseResult {
   return { items, errors };
 }
 
-export async function parseUploadedFile(file: File): Promise<ParseFileResult> {
+function isImageFile(file: File, ext: string): boolean {
+  if (file.type && file.type.startsWith('image/')) return true;
+  return ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'].includes(ext);
+}
+
+export async function parseImageVocab(
+  file: File,
+  onProgress?: ParseProgressCallback
+): Promise<ParseFileResult> {
+  const name = file.name || 'anh-tu-vung.png';
+  const baseUnitTitle =
+    name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Từ vựng từ ảnh';
+
+  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  try {
+    onProgress?.(5, 'Đang khởi tạo bộ nhận diện chữ (Anh + Việt)...');
+    worker = await createWorker(['eng', 'vie'], 1, {
+      logger: (m) => {
+        if (typeof m.progress === 'number') {
+          const pct = Math.min(99, Math.max(5, Math.round(m.progress * 100)));
+          const label =
+            m.status === 'recognizing text'
+              ? `Đang quét chữ trong ảnh... (${pct}%)`
+              : m.status === 'loading language traineddata'
+              ? `Đang tải từ điển nhận diện Anh–Việt... (${pct}%)`
+              : `Đang xử lý ảnh... (${pct}%)`;
+          onProgress?.(pct, label);
+        }
+      },
+    });
+
+    const { data } = await worker.recognize(file);
+    const rawText = (data.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 1)
+      .join('\n');
+
+    onProgress?.(100, 'Hoàn tất quét ảnh');
+
+    if (!rawText) {
+      return {
+        items: [],
+        errors: [
+          'Không đọc được chữ trong ảnh. Hãy thử ảnh rõ nét hơn, chụp thẳng hoặc chỉnh sáng nền trắng chữ đen.',
+        ],
+        sourceLabel: name,
+        previewText: '',
+        isImage: true,
+      };
+    }
+
+    const result = parseTextVocab(rawText, baseUnitTitle);
+    return {
+      ...result,
+      sourceLabel: name,
+      previewText: rawText,
+      isImage: true,
+    };
+  } catch {
+    return {
+      items: [],
+      errors: [
+        `Không thể quét chữ từ ảnh "${name}". Vui lòng kiểm tra kết nối mạng (lần đầu cần tải bộ ngôn ngữ OCR) hoặc thử dán text trực tiếp.`,
+      ],
+      sourceLabel: name,
+      previewText: '',
+      isImage: true,
+    };
+  } finally {
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+  }
+}
+
+export async function parseUploadedFile(
+  file: File,
+  onProgress?: ParseProgressCallback
+): Promise<ParseFileResult> {
   const name = file.name || 'file';
   const ext = name.split('.').pop()?.toLowerCase() || '';
-  const baseUnitTitle = name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Bộ từ từ file';
+  const baseUnitTitle =
+    name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Bộ từ từ file';
 
   try {
+    if (isImageFile(file, ext)) {
+      return await parseImageVocab(file, onProgress);
+    }
+
     if (ext === 'json') {
       const text = await file.text();
       const result = parseJsonVocab(text);
@@ -482,7 +642,7 @@ export async function parseUploadedFile(file: File): Promise<ParseFileResult> {
     return {
       items: [],
       errors: [
-        `Định dạng ".${ext || 'không rõ'}" chưa được hỗ trợ. Hãy dùng file .xlsx, .xls, .csv, .tsv, .txt, .docx hoặc .json.`,
+        `Định dạng ".${ext || 'không rõ'}" chưa được hỗ trợ. Hãy dùng ảnh (.png, .jpg, .webp) hoặc file .xlsx, .xls, .csv, .tsv, .txt, .docx, .json.`,
       ],
       sourceLabel: name,
     };

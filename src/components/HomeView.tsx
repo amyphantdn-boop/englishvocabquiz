@@ -278,7 +278,7 @@ export function HomeView({
               Tải lên hoặc dán file danh sách từ vựng của bạn
             </h3>
             <p className="mt-1 text-xs leading-relaxed text-[#5B7074] sm:text-sm">
-              Hỗ trợ kéo thả, chọn file hoặc bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán trực tiếp file <strong className="text-[#1E2F33]">Excel (.xlsx/.xls), CSV/TSV, Word (.docx), TXT, JSON</strong> để web tự động sinh đề cương và câu hỏi trắc nghiệm. Bạn cũng có thể sửa trực tiếp mảng <code className="font-mono text-[#0F766E]">SAMPLE_VOCAB</code> trong tệp <code className="font-mono text-[#0F766E]">src/data/sampleVocab.ts</code>.
+              Hỗ trợ kéo thả, chọn file hoặc bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán trực tiếp <strong className="text-[#C2592B]">ảnh PNG/JPG/WebP</strong> (tự quét chữ OCR miễn phí) hoặc file <strong className="text-[#1E2F33]">Excel (.xlsx/.xls), CSV/TSV, Word (.docx), TXT, JSON</strong> để web tự sinh đề cương và trắc nghiệm. Bạn cũng có thể sửa trực tiếp mảng <code className="font-mono text-[#0F766E]">SAMPLE_VOCAB</code> trong tệp <code className="font-mono text-[#0F766E]">src/data/sampleVocab.ts</code>.
             </p>
           </div>
           <button

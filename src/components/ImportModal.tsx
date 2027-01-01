@@ -9,13 +9,16 @@ import {
   Image as ImageIcon,
   Loader2,
   RotateCcw,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { QUICK_IMPORT_TEMPLATE } from '../data/sampleVocab';
 import { VocabItem } from '../types/vocab';
 import {
+  isImageUpload,
   parseJsonVocab,
+  parseMultipleImages,
   parseTextVocab,
   parseUploadedFile,
 } from '../utils/parser';
@@ -26,6 +29,14 @@ interface ImportModalProps {
   onClose: () => void;
   onImport: (items: VocabItem[], mode: 'append' | 'replace') => void;
   onResetSample: () => void;
+}
+
+interface ImageEntry {
+  id: string;
+  name: string;
+  previewUrl: string;
+  rawText: string;
+  error?: string;
 }
 
 const JSON_EXAMPLE = JSON.stringify(
@@ -52,22 +63,33 @@ const JSON_EXAMPLE = JSON.stringify(
 const ACCEPTED_FILES =
   'image/*,.png,.jpg,.jpeg,.webp,.bmp,.gif,.xlsx,.xls,.csv,.tsv,.txt,.docx,.json,.md';
 
-function extractFileFromClipboard(data: DataTransfer | null): File | null {
-  if (!data) return null;
-  // Prefer clipboardData.items for screenshots (Win+Shift+S, Zalo, Chrome Copy Image)
+function extractFilesFromClipboard(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const collected: File[] = [];
   if (data.items && data.items.length > 0) {
     for (let i = 0; i < data.items.length; i++) {
       const item = data.items[i];
       if (item.kind === 'file') {
         const file = item.getAsFile();
-        if (file) return file;
+        if (file) collected.push(file);
       }
     }
   }
-  if (data.files && data.files.length > 0) {
-    return data.files[0];
+  if (collected.length === 0 && data.files && data.files.length > 0) {
+    for (let i = 0; i < data.files.length; i++) {
+      collected.push(data.files[i]);
+    }
   }
-  return null;
+  return collected;
+}
+
+function buildCombinedOcrText(entries: ImageEntry[]): string {
+  return entries
+    .map((entry, idx) => {
+      const header = `# Ảnh ${idx + 1}: ${entry.name}`;
+      return entry.rawText.trim() ? `${header}\n${entry.rawText.trim()}` : header;
+    })
+    .join('\n\n');
 }
 
 export function ImportModal({
@@ -82,38 +104,39 @@ export function ImportModal({
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [copied, setCopied] = useState(false);
 
-  // File / Image OCR import state
+  // Batch File / Image OCR import state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isReadingFile, setIsReadingFile] = useState(false);
   const [ocrProgress, setOcrProgress] = useState<{ pct: number; label: string } | null>(null);
-  const [fileName, setFileName] = useState<string | null>(null);
-  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+
+  const [imageEntries, setImageEntries] = useState<ImageEntry[]>([]);
   const [ocrText, setOcrText] = useState('');
-  const [ocrUnitTitle, setOcrUnitTitle] = useState('Từ vựng từ ảnh');
-  const [isImageSource, setIsImageSource] = useState(false);
-  const [fileParsed, setFileParsed] = useState<{ items: VocabItem[]; errors: string[] }>({
+  const [docFileNames, setDocFileNames] = useState<string[]>([]);
+  const [docParsed, setDocParsed] = useState<{ items: VocabItem[]; errors: string[] }>({
     items: [],
     errors: [],
   });
 
-  // Cleanup object URL on unmount or replacement
+  // Track active preview URLs for safe cleanup on unmount
+  const previewUrlsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    const urls = previewUrlsRef.current;
     return () => {
-      if (imagePreviewUrl) {
-        URL.revokeObjectURL(imagePreviewUrl);
-      }
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
     };
-  }, [imagePreviewUrl]);
+  }, []);
 
   // Listen for Ctrl+V file/image paste anywhere while modal is open
+  const processFilesRef = useRef<(files: File[]) => Promise<void>>(async () => {});
   useEffect(() => {
     if (!open) return;
     const onWindowPaste = (e: ClipboardEvent) => {
-      const file = extractFileFromClipboard(e.clipboardData);
-      if (file) {
+      const files = extractFilesFromClipboard(e.clipboardData);
+      if (files.length > 0) {
         e.preventDefault();
-        void processFile(file);
+        void processFilesRef.current(files);
       }
     };
     window.addEventListener('paste', onWindowPaste);
@@ -125,79 +148,139 @@ export function ImportModal({
     return tab === 'json' ? parseJsonVocab(rawText) : parseTextVocab(rawText);
   }, [rawText, tab]);
 
-  // Live re-parse when user edits OCR text extracted from an image
-  const ocrLiveParsed = useMemo(() => {
-    if (!isImageSource || !ocrText.trim()) return null;
-    return parseTextVocab(ocrText, ocrUnitTitle);
-  }, [isImageSource, ocrText, ocrUnitTitle]);
+  const combinedFileParsed = useMemo(() => {
+    const ocrResult = ocrText.trim()
+      ? parseTextVocab(ocrText, 'Từ vựng từ ảnh')
+      : { items: [], errors: [] };
+    const imageReadErrors = imageEntries
+      .map((e) => e.error)
+      .filter((e): e is string => Boolean(e));
 
-  const activeParsed =
-    tab === 'file' ? (ocrLiveParsed ?? fileParsed) : textParsed;
+    return {
+      items: [...docParsed.items, ...ocrResult.items],
+      errors: [...docParsed.errors, ...imageReadErrors, ...ocrResult.errors],
+    };
+  }, [docParsed, ocrText, imageEntries]);
 
-  if (!open) return null;
+  const activeParsed = tab === 'file' ? combinedFileParsed : textParsed;
 
-  const clearFileState = () => {
-    if (imagePreviewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
-    setImagePreviewUrl(null);
-    setFileName(null);
+  const clearAllFiles = () => {
+    previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    previewUrlsRef.current.clear();
+    setImageEntries([]);
     setOcrText('');
-    setIsImageSource(false);
+    setDocFileNames([]);
+    setDocParsed({ items: [], errors: [] });
     setOcrProgress(null);
-    setFileParsed({ items: [], errors: [] });
   };
 
-  async function processFile(file: File) {
-    const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
-    const isImg =
-      (file.type && file.type.startsWith('image/')) ||
-      ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'].includes(ext);
+  const handleRemoveImage = (id: string) => {
+    setImageEntries((prev) => {
+      const removed = prev.find((e) => e.id === id);
+      if (removed) {
+        URL.revokeObjectURL(removed.previewUrl);
+        previewUrlsRef.current.delete(removed.previewUrl);
+      }
+      const next = prev.filter((e) => e.id !== id);
+      setOcrText(next.length > 0 ? buildCombinedOcrText(next) : '');
+      return next;
+    });
+  };
 
-    const displayName =
-      file.name && file.name !== 'image.png'
-        ? file.name
-        : isImg
-        ? `anh-dan-${new Date().toLocaleTimeString('vi-VN').replace(/:/g, '-')}.png`
-        : 'file';
+  const processFiles = async (incomingFiles: File[]) => {
+    if (incomingFiles.length === 0) return;
+
+    const imageFiles: File[] = [];
+    const docFiles: File[] = [];
+    incomingFiles.forEach((f) => {
+      if (isImageUpload(f)) imageFiles.push(f);
+      else docFiles.push(f);
+    });
 
     setTab('file');
     setIsReadingFile(true);
-    setFileName(displayName);
-    setIsImageSource(isImg);
-    setOcrText('');
-    setFileParsed({ items: [], errors: [] });
 
-    if (imagePreviewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-    }
-    if (isImg) {
-      setImagePreviewUrl(URL.createObjectURL(file));
-      setOcrUnitTitle(
-        displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Từ vựng từ ảnh'
-      );
-      setOcrProgress({ pct: 5, label: 'Đang chuẩn bị quét chữ trong ảnh...' });
-    } else {
-      setImagePreviewUrl(null);
-      setOcrProgress(null);
+    // 1. Handle non-image files (Excel, Word, CSV, TSV, TXT, JSON)
+    if (docFiles.length > 0) {
+      setOcrProgress({
+        pct: 20,
+        label: `Đang đọc ${docFiles.length} file tài liệu...`,
+      });
+      const newItems: VocabItem[] = [];
+      const newErrors: string[] = [];
+      const newNames: string[] = [];
+
+      for (const file of docFiles) {
+        const res = await parseUploadedFile(file);
+        newNames.push(file.name);
+        newItems.push(...res.items);
+        newErrors.push(...res.errors);
+      }
+
+      setDocFileNames((prev) => [...prev, ...newNames]);
+      setDocParsed((prev) => ({
+        items: [...prev.items, ...newItems],
+        errors: [...prev.errors, ...newErrors],
+      }));
     }
 
-    const result = await parseUploadedFile(file, (pct, label) => {
-      setOcrProgress({ pct, label });
-    });
+    // 2. Handle batch images with ONE shared Tesseract OCR worker
+    if (imageFiles.length > 0) {
+      const tempEntries: ImageEntry[] = imageFiles.map((file, idx) => {
+        const previewUrl = URL.createObjectURL(file);
+        previewUrlsRef.current.add(previewUrl);
+        const displayName =
+          file.name && file.name !== 'image.png'
+            ? file.name
+            : `anh-${imageEntries.length + idx + 1}-${new Date()
+                .toLocaleTimeString('vi-VN')
+                .replace(/:/g, '-')}.png`;
+        return {
+          id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          name: displayName,
+          previewUrl,
+          rawText: '',
+        };
+      });
 
-    if (result.isImage) {
-      setOcrText(result.previewText || '');
+      setImageEntries((prev) => [...prev, ...tempEntries]);
+      setOcrProgress({
+        pct: 5,
+        label: `Đang chuẩn bị quét ${imageFiles.length} ảnh...`,
+      });
+
+      const ocrResults = await parseMultipleImages(imageFiles, (p) => {
+        setOcrProgress({ pct: p.percent, label: p.label });
+      });
+
+      const completedEntries: ImageEntry[] = tempEntries.map((entry, idx) => ({
+        ...entry,
+        rawText: ocrResults[idx]?.rawText || '',
+        error: ocrResults[idx]?.error,
+      }));
+
+      setImageEntries((prev) => {
+        const updated = prev.map((existing) => {
+          const found = completedEntries.find((c) => c.id === existing.id);
+          return found ?? existing;
+        });
+        setOcrText(buildCombinedOcrText(updated));
+        return updated;
+      });
     }
-    setFileParsed({ items: result.items, errors: result.errors });
+
     setIsReadingFile(false);
     setOcrProgress(null);
-  }
+  };
+
+  processFilesRef.current = processFiles;
+
+  if (!open) return null;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      void processFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) {
+      void processFiles(files);
     }
     e.target.value = '';
   };
@@ -206,9 +289,9 @@ export function ImportModal({
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      void processFile(file);
+    const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      void processFiles(files);
     }
   };
 
@@ -232,9 +315,11 @@ export function ImportModal({
     if (activeParsed.items.length === 0) return;
     onImport(activeParsed.items, importMode);
     setRawText('');
-    clearFileState();
+    clearAllFiles();
     onClose();
   };
+
+  const hasAnyUpload = imageEntries.length > 0 || docFileNames.length > 0;
 
   return (
     <div
@@ -248,10 +333,10 @@ export function ImportModal({
         <div className="flex items-center justify-between border-b border-[#EDF1F2] px-5 py-4 sm:px-6">
           <div>
             <h2 id="import-modal-title" className="text-lg font-bold text-[#142022]">
-              Nhập từ vựng từ ảnh, file hoặc dán trực tiếp
+              Nhập từ vựng từ nhiều ảnh, file hoặc dán text
             </h2>
             <p className="mt-0.5 text-xs text-[#64787C]">
-              Dán ảnh chụp màn hình (PNG/JPG) bằng Ctrl+V, kéo thả file Excel/Word/CSV/TXT/JSON để web tự tách từ.
+              Chọn nhiều ảnh PNG/JPG, kéo thả cả thư mục file hoặc dán liên tiếp bằng Ctrl+V — web tự gộp và xử lý cùng lúc.
             </p>
           </div>
           <button
@@ -302,6 +387,16 @@ export function ImportModal({
             </div>
 
             <div className="flex items-center gap-2">
+              {tab === 'file' && hasAnyUpload && !isReadingFile && (
+                <button
+                  type="button"
+                  onClick={clearAllFiles}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#FDA4AF] bg-[#FFF1F2] px-3 text-xs font-semibold text-[#BE123C] hover:bg-[#FFE4E6]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Xóa hết</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleLoadSample}
@@ -322,7 +417,7 @@ export function ImportModal({
 
           {tab === 'file' ? (
             <div className="space-y-4">
-              {/* Drop / Paste / Click Zone */}
+              {/* Multi-file Drop / Paste / Click Zone */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -339,7 +434,9 @@ export function ImportModal({
                     fileInputRef.current?.click();
                   }
                 }}
-                className={`flex min-h-[175px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-7 text-center transition-colors ${
+                className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 text-center transition-colors ${
+                  hasAnyUpload ? 'min-h-[126px] py-5' : 'min-h-[175px] py-7'
+                } ${
                   isDragging
                     ? 'border-[#0F766E] bg-[#E6F5F3]'
                     : 'border-[#C6D5D8] bg-[#F7FAFA] hover:border-[#0F766E] hover:bg-[#F0FAF8]'
@@ -348,6 +445,7 @@ export function ImportModal({
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   accept={ACCEPTED_FILES}
                   onChange={handleFileChange}
                   className="hidden"
@@ -357,7 +455,7 @@ export function ImportModal({
                   <div className="w-full max-w-md">
                     <Loader2 className="mx-auto h-8 w-8 animate-spin text-[#0F766E]" />
                     <p className="mt-3 text-sm font-semibold text-[#142022]">
-                      {ocrProgress?.label || `Đang đọc và xử lý ${fileName}...`}
+                      {ocrProgress?.label || 'Đang xử lý các file đã chọn...'}
                     </p>
                     {ocrProgress && (
                       <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-[#DCE6E7]">
@@ -368,63 +466,89 @@ export function ImportModal({
                       </div>
                     )}
                     <p className="mt-2 text-xs text-[#64787C]">
-                      Lần đầu quét ảnh sẽ tải bộ nhận diện Anh–Việt miễn phí (khoảng vài giây).
+                      Các ảnh được quét lần lượt miễn phí ngay trên trình duyệt bằng chung 1 bộ OCR.
                     </p>
                   </div>
                 ) : (
                   <>
                     <div className="flex items-center gap-2">
-                      <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#E6F5F3] text-[#0F766E]">
+                      <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#E6F5F3] text-[#0F766E]">
                         <Upload className="h-5 w-5" />
                       </span>
-                      <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#FFF4EE] text-[#C2592B]">
+                      <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FFF4EE] text-[#C2592B]">
                         <ImageIcon className="h-5 w-5" />
                       </span>
                     </div>
-                    <p className="mt-3 text-base font-bold text-[#142022]">
-                      Bấm Ctrl+V dán ảnh/file, kéo thả hoặc nhấn chọn
+                    <p className="mt-2.5 text-sm font-bold text-[#142022] sm:text-base">
+                      {hasAnyUpload
+                        ? 'Nhấn để thêm ảnh / file khác, kéo thả hoặc bấm Ctrl+V dán tiếp'
+                        : 'Chọn nhiều ảnh / file, kéo thả hoặc bấm Ctrl+V để dán'}
                     </p>
-                    <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#5B7074]">
-                      Hỗ trợ <strong className="text-[#C2592B]">ảnh PNG, JPG, JPEG, WebP</strong> (tự động quét chữ OCR miễn phí ngay trên trình duyệt) và file{' '}
+                    <p className="mt-1 max-w-lg text-xs leading-relaxed text-[#5B7074]">
+                      Hỗ trợ chọn nhiều <strong className="text-[#C2592B]">ảnh PNG, JPG, JPEG, WebP</strong> cùng lúc và file{' '}
                       <strong className="text-[#1E2F33]">Excel (.xlsx/.xls), CSV/TSV, Word (.docx), TXT, JSON</strong>.
                     </p>
-                    {fileName && (
-                      <div
-                        className="mt-3.5 inline-flex items-center gap-2 rounded-xl border border-[#99D5CE] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0B5D56]"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span className="max-w-[260px] truncate">{fileName}</span>
-                        <button
-                          type="button"
-                          onClick={clearFileState}
-                          className="text-[#64787C] hover:text-[#BE123C]"
-                          aria-label="Xóa file đã chọn"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )}
                   </>
                 )}
               </div>
 
-              {/* Image Preview + Editable OCR Result */}
-              {isImageSource && imagePreviewUrl && (
-                <div className="grid grid-cols-1 gap-4 rounded-2xl border border-[#E2E8E9] bg-[#FAFBFB] p-4 sm:grid-cols-3">
-                  <div className="flex flex-col gap-2">
-                    <span className="text-xs font-semibold text-[#526569]">Ảnh bạn vừa dán</span>
-                    <img
-                      src={imagePreviewUrl}
-                      alt="Ảnh danh sách từ vựng"
-                      className="max-h-44 w-full rounded-xl border border-[#DCE4E6] bg-white object-contain"
-                    />
+              {/* Uploaded Document Badges */}
+              {docFileNames.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-[#526569]">File tài liệu:</span>
+                  {docFileNames.map((name, i) => (
+                    <span
+                      key={`${name}-${i}`}
+                      className="rounded-lg border border-[#D4DFE1] bg-[#F4F8F8] px-2.5 py-1 font-medium text-[#1E2F33]"
+                    >
+                      {name}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Multiple Images Thumbnail Strip + Combined Editable OCR Box */}
+              {imageEntries.length > 0 && (
+                <div className="space-y-3 rounded-2xl border border-[#E2E8E9] bg-[#FAFBFB] p-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#142022] tabular-nums">
+                      Đã thêm {imageEntries.length} ảnh
+                    </span>
+                    <span className="text-[11px] text-[#64787C]">
+                      Bấm dấu × trên ảnh nếu muốn bỏ ảnh đó
+                    </span>
                   </div>
-                  <div className="flex flex-col gap-2 sm:col-span-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <label htmlFor="ocr-edit-box" className="text-xs font-semibold text-[#142022]">
-                        Văn bản quét từ ảnh (sửa tay nhanh nếu OCR đọc nhầm ký tự)
-                      </label>
-                    </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 md:grid-cols-5">
+                    {imageEntries.map((entry, idx) => (
+                      <div
+                        key={entry.id}
+                        className="group relative overflow-hidden rounded-xl border border-[#DCE4E6] bg-white"
+                      >
+                        <img
+                          src={entry.previewUrl}
+                          alt={`Ảnh ${idx + 1}: ${entry.name}`}
+                          className="h-20 w-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveImage(entry.id)}
+                          aria-label={`Bỏ ${entry.name}`}
+                          className="absolute top-1 right-1 flex h-6 w-6 items-center justify-center rounded-full bg-[#142022]/75 text-white transition-colors hover:bg-[#BE123C]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                        <p className="truncate px-2 py-1 text-[10px] font-medium text-[#46595D]">
+                          #{idx + 1} · {entry.name}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="space-y-1.5 pt-1">
+                    <label htmlFor="ocr-edit-box" className="text-xs font-semibold text-[#142022]">
+                      Văn bản gộp từ tất cả ảnh (sửa tay nhanh nếu OCR đọc nhầm)
+                    </label>
                     <textarea
                       id="ocr-edit-box"
                       value={ocrText}
@@ -432,8 +556,8 @@ export function ImportModal({
                       rows={6}
                       placeholder={
                         isReadingFile
-                          ? 'Đang quét chữ từ ảnh...'
-                          : 'Nội dung sau khi quét sẽ hiện ở đây — bạn có thể chỉnh lại dạng: từ | nghĩa tiếng Việt'
+                          ? 'Đang quét chữ từ các ảnh...'
+                          : 'Nội dung quét từ tất cả ảnh sẽ gộp chung tại đây — bạn có thể chỉnh lại dạng: từ | nghĩa tiếng Việt'
                       }
                       className="w-full rounded-xl border border-[#D4DFE1] bg-white p-3 font-mono text-xs leading-relaxed text-[#142022] focus:border-[#0F766E] focus:outline-none"
                     />
@@ -442,12 +566,9 @@ export function ImportModal({
               )}
 
               <div className="rounded-xl bg-[#F4F8F8] p-3.5 text-xs leading-relaxed text-[#33464A]">
-                <p className="font-semibold text-[#142022]">Mẹo để đọc ảnh & file chuẩn nhất:</p>
+                <p className="font-semibold text-[#142022]">Mẹo dùng nhanh nhiều ảnh:</p>
                 <p className="mt-1">
-                  Với ảnh chụp bảng từ vựng, hãy chụp rõ nét, không nghiêng; web tự nhận các dạng dòng như{' '}
-                  <code className="font-mono text-[#0F766E]">word - nghĩa</code>,{' '}
-                  <code className="font-mono text-[#0F766E]">word (v.) /ipa/ nghĩa</code> hoặc{' '}
-                  <code className="font-mono text-[#0F766E]">Từ | Nghĩa</code>.
+                  Bạn có thể quét chọn <strong>nhiều ảnh cùng lúc</strong> từ máy tính, hoặc chụp từng màn hình rồi bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán nối tiếp từng tấm — web sẽ cộng dồn toàn bộ từ vựng thay vì ghi đè!
                 </p>
               </div>
             </div>
@@ -458,7 +579,7 @@ export function ImportModal({
                 {tab === 'text' ? (
                   <>
                     <p className="font-semibold text-[#142022]">
-                      Mỗi dòng 1 từ vựng (phân tách bằng <code className="font-mono text-[#0F766E]">|</code>, <code className="font-mono text-[#0F766E]">Tab</code>, <code className="font-mono text-[#0F766E]">;</code>, <code className="font-mono text-[#0F766E]">-</code> hoặc <code className="font-mono text-[#0F766E]">:</code>). Bạn cũng có thể bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán thẳng ảnh PNG/JPG hoặc file vào đây!
+                      Mỗi dòng 1 từ vựng (phân tách bằng <code className="font-mono text-[#0F766E]">|</code>, <code className="font-mono text-[#0F766E]">Tab</code>, <code className="font-mono text-[#0F766E]">;</code>, <code className="font-mono text-[#0F766E]">-</code> hoặc <code className="font-mono text-[#0F766E]">:</code>). Bạn cũng có thể bấm <code className="font-mono text-[#0F766E]">Ctrl+V</code> dán ảnh PNG/JPG hoặc file vào đây!
                     </p>
                     <p className="mt-1">
                       <strong>Cách nhanh (2 cột):</strong>{' '}

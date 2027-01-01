@@ -490,9 +490,117 @@ export function parseJsonVocab(rawJson: string): ParseResult {
   return { items, errors };
 }
 
+export function isImageUpload(file: File): boolean {
+  const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+  if (file.type && file.type.startsWith('image/')) return true;
+  return ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'].includes(ext);
+}
+
 function isImageFile(file: File, ext: string): boolean {
   if (file.type && file.type.startsWith('image/')) return true;
   return ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'].includes(ext);
+}
+
+export interface BatchImageProgress {
+  current: number;
+  total: number;
+  percent: number;
+  label: string;
+}
+
+export async function parseMultipleImages(
+  files: File[],
+  onProgress?: (progress: BatchImageProgress) => void
+): Promise<Array<{ file: File; rawText: string; error?: string }>> {
+  if (files.length === 0) return [];
+  const results: Array<{ file: File; rawText: string; error?: string }> = [];
+  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  let activeIndex = 0;
+
+  try {
+    onProgress?.({
+      current: 1,
+      total: files.length,
+      percent: 5,
+      label: 'Đang khởi tạo bộ nhận diện chữ Anh–Việt...',
+    });
+
+    worker = await createWorker(['eng', 'vie'], 1, {
+      logger: (m) => {
+        if (typeof m.progress === 'number') {
+          const perFilePct = Math.min(1, Math.max(0, m.progress));
+          const overall =
+            files.length > 1 && m.status === 'recognizing text'
+              ? Math.round(((activeIndex + perFilePct) / files.length) * 100)
+              : Math.min(99, Math.max(5, Math.round(perFilePct * 100)));
+          const prefix = files.length > 1 ? `Ảnh ${activeIndex + 1}/${files.length}: ` : '';
+          const label =
+            m.status === 'recognizing text'
+              ? `${prefix}Đang quét chữ... (${overall}%)`
+              : m.status === 'loading language traineddata'
+              ? `Đang tải từ điển Anh–Việt... (${Math.round(perFilePct * 100)}%)`
+              : `${prefix}Đang xử lý ảnh...`;
+          onProgress?.({
+            current: activeIndex + 1,
+            total: files.length,
+            percent: Math.min(99, Math.max(5, overall)),
+            label,
+          });
+        }
+      },
+    });
+
+    for (let i = 0; i < files.length; i++) {
+      activeIndex = i;
+      const file = files[i];
+      try {
+        const { data } = await worker.recognize(file);
+        const rawText = (data.text || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 1)
+          .join('\n');
+        results.push({
+          file,
+          rawText,
+          error: rawText
+            ? undefined
+            : `Ảnh "${file.name || `#${i + 1}`}": Không đọc được chữ rõ ràng.`,
+        });
+      } catch {
+        results.push({
+          file,
+          rawText: '',
+          error: `Ảnh "${file.name || `#${i + 1}`}": Lỗi khi quét OCR.`,
+        });
+      }
+    }
+
+    onProgress?.({
+      current: files.length,
+      total: files.length,
+      percent: 100,
+      label: `Đã quét xong ${files.length} ảnh`,
+    });
+  } catch {
+    files.slice(results.length).forEach((file, idx) => {
+      results.push({
+        file,
+        rawText: '',
+        error: `Không thể quét chữ từ ảnh "${file.name || `#${idx + 1}`}". Vui lòng kiểm tra kết nối mạng (lần đầu cần tải bộ ngôn ngữ OCR).`,
+      });
+    });
+  } finally {
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // Ignore terminate errors
+      }
+    }
+  }
+
+  return results;
 }
 
 export async function parseImageVocab(
@@ -503,71 +611,30 @@ export async function parseImageVocab(
   const baseUnitTitle =
     name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Từ vựng từ ảnh';
 
-  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
-  try {
-    onProgress?.(5, 'Đang khởi tạo bộ nhận diện chữ (Anh + Việt)...');
-    worker = await createWorker(['eng', 'vie'], 1, {
-      logger: (m) => {
-        if (typeof m.progress === 'number') {
-          const pct = Math.min(99, Math.max(5, Math.round(m.progress * 100)));
-          const label =
-            m.status === 'recognizing text'
-              ? `Đang quét chữ trong ảnh... (${pct}%)`
-              : m.status === 'loading language traineddata'
-              ? `Đang tải từ điển nhận diện Anh–Việt... (${pct}%)`
-              : `Đang xử lý ảnh... (${pct}%)`;
-          onProgress?.(pct, label);
-        }
-      },
-    });
+  const [single] = await parseMultipleImages([file], (p) => {
+    onProgress?.(p.percent, p.label);
+  });
 
-    const { data } = await worker.recognize(file);
-    const rawText = (data.text || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 1)
-      .join('\n');
-
-    onProgress?.(100, 'Hoàn tất quét ảnh');
-
-    if (!rawText) {
-      return {
-        items: [],
-        errors: [
-          'Không đọc được chữ trong ảnh. Hãy thử ảnh rõ nét hơn, chụp thẳng hoặc chỉnh sáng nền trắng chữ đen.',
-        ],
-        sourceLabel: name,
-        previewText: '',
-        isImage: true,
-      };
-    }
-
-    const result = parseTextVocab(rawText, baseUnitTitle);
-    return {
-      ...result,
-      sourceLabel: name,
-      previewText: rawText,
-      isImage: true,
-    };
-  } catch {
+  if (!single || !single.rawText) {
     return {
       items: [],
       errors: [
-        `Không thể quét chữ từ ảnh "${name}". Vui lòng kiểm tra kết nối mạng (lần đầu cần tải bộ ngôn ngữ OCR) hoặc thử dán text trực tiếp.`,
+        single?.error ||
+          'Không đọc được chữ trong ảnh. Hãy thử ảnh rõ nét hơn, chụp thẳng hoặc nền trắng chữ đen.',
       ],
       sourceLabel: name,
       previewText: '',
       isImage: true,
     };
-  } finally {
-    if (worker) {
-      try {
-        await worker.terminate();
-      } catch {
-        // Ignore terminate errors
-      }
-    }
   }
+
+  const result = parseTextVocab(single.rawText, baseUnitTitle);
+  return {
+    ...result,
+    sourceLabel: name,
+    previewText: single.rawText,
+    isImage: true,
+  };
 }
 
 export async function parseUploadedFile(

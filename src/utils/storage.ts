@@ -1,8 +1,9 @@
-import { AttemptRecord, VocabItem } from '../types/vocab';
+import { AttemptRecord, FeedbackEntry, VocabItem } from '../types/vocab';
 import { SAMPLE_VOCAB } from '../data/sampleVocab';
 
 const VOCAB_KEY = 'vocab_lab_deck_v1';
 const HISTORY_KEY = 'vocab_lab_history_v1';
+const FEEDBACK_KEY = 'vocab_lab_feedback_v1';
 
 export function loadVocabDeck(): VocabItem[] {
   try {
@@ -43,6 +44,28 @@ export function loadHistory(): AttemptRecord[] {
 export function saveHistory(records: AttemptRecord[]): void {
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(records));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export function loadFeedback(): FeedbackEntry[] {
+  try {
+    const raw = localStorage.getItem(FEEDBACK_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed as FeedbackEntry[];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveFeedback(entries: FeedbackEntry[]): void {
+  try {
+    localStorage.setItem(FEEDBACK_KEY, JSON.stringify(entries));
   } catch {
     // Ignore storage quota errors gracefully
   }

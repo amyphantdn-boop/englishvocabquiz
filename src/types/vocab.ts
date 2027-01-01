@@ -84,3 +84,15 @@ export interface AttemptRecord {
   totalRetries: number;
   missedWords: MissedWordRecord[];
 }
+
+export type FeedbackCategory = 'change' | 'question' | 'bug';
+
+export interface FeedbackEntry {
+  id: string;
+  category: FeedbackCategory;
+  contextLabel: string;
+  content: string;
+  timestamp: string;
+  resolved: boolean;
+}
+

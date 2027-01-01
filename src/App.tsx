@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { MessageSquarePlus } from 'lucide-react';
+import { FeedbackDrawer } from './components/FeedbackDrawer';
 import { Header } from './components/Header';
 import { HistoryModal } from './components/HistoryModal';
 import { HomeView } from './components/HomeView';
@@ -10,6 +12,8 @@ import { SAMPLE_VOCAB } from './data/sampleVocab';
 import {
   AppView,
   AttemptRecord,
+  FeedbackCategory,
+  FeedbackEntry,
   MissedWordRecord,
   PracticeQuestionState,
   QuizMode,
@@ -22,8 +26,10 @@ import {
 import { generateQuizQuestions } from './utils/quizGenerator';
 import { stopSpeech } from './utils/speech';
 import {
+  loadFeedback,
   loadHistory,
   loadVocabDeck,
+  saveFeedback,
   saveHistory,
   saveVocabDeck,
 } from './utils/storage';
@@ -73,8 +79,10 @@ export default function App() {
   const [lastRecord, setLastRecord] = useState<AttemptRecord | null>(null);
 
   // Modals & toast
+  const [feedback, setFeedback] = useState<FeedbackEntry[]>(() => loadFeedback());
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [showFeedback, setShowFeedback] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -93,6 +101,11 @@ export default function App() {
   useEffect(() => {
     saveHistory(history);
   }, [history]);
+
+  // Persist feedback notes
+  useEffect(() => {
+    saveFeedback(feedback);
+  }, [feedback]);
 
   // Keep selectedUnitIds synced if units are deleted/replaced
   useEffect(() => {
@@ -349,7 +362,7 @@ export default function App() {
     selectedUnitIds.length === 1 ? selectedUnitIds[0] : 'all';
 
   return (
-    <div className="min-h-screen bg-[#F4F6F7] text-[#142022]">
+    <div className="min-h-screen bg-[#F4F6F7] pb-20 text-[#142022]">
       <Header
         view={view}
         historyCount={history.length}
@@ -459,6 +472,66 @@ export default function App() {
         onClose={() => setShowHistory(false)}
         onClearHistory={handleClearHistory}
       />
+
+      <FeedbackDrawer
+        open={showFeedback}
+        contextLabel={
+          view === 'home'
+            ? 'Trang chủ — Chọn phạm vi'
+            : view === 'syllabus'
+            ? 'Đề cương từ vựng'
+            : view === 'result'
+            ? 'Màn hình kết quả'
+            : questions[currentIndex]
+            ? `Câu ${currentIndex + 1}/${questions.length} (${quizMode === 'practice' ? 'Luyện tập' : 'Kiểm tra'} · ${questions[currentIndex].unitTitle})`
+            : 'Bài tập trắc nghiệm'
+        }
+        entries={feedback}
+        onClose={() => setShowFeedback(false)}
+        onAdd={(category: FeedbackCategory, content: string, contextLabel: string) => {
+          const entry: FeedbackEntry = {
+            id: `fb-${Date.now()}`,
+            category,
+            contextLabel,
+            content,
+            timestamp: new Date().toISOString(),
+            resolved: false,
+          };
+          setFeedback((prev) => [entry, ...prev]);
+          notify('Đã lưu ghi chú yêu cầu / thắc mắc.');
+        }}
+        onToggleResolved={(id) =>
+          setFeedback((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, resolved: !item.resolved } : item
+            )
+          )
+        }
+        onDelete={(id) => {
+          setFeedback((prev) => prev.filter((item) => item.id !== id));
+          notify('Đã xóa ghi chú.');
+        }}
+        onClearAll={() => {
+          setFeedback([]);
+          notify('Đã xóa toàn bộ ghi chú góp ý.');
+        }}
+      />
+
+      {/* Compact Floating Feedback Trigger */}
+      <button
+        type="button"
+        onClick={() => setShowFeedback(true)}
+        className="fixed right-4 bottom-4 z-40 inline-flex h-11 items-center gap-2 rounded-2xl border border-[#D4DFE1] bg-white px-4 text-xs font-semibold text-[#1E2F33] shadow-[0_6px_20px_rgba(20,32,34,0.12)] transition-all hover:-translate-y-0.5 hover:border-[#0F766E] hover:text-[#0F766E] sm:right-6 sm:bottom-6 sm:text-sm"
+        aria-label="Mở khung góp ý và thắc mắc"
+      >
+        <MessageSquarePlus className="h-4 w-4 text-[#0F766E]" />
+        <span className="whitespace-nowrap">Góp ý & Thắc mắc</span>
+        {feedback.filter((f) => !f.resolved).length > 0 && (
+          <span className="tabular-nums text-[#C2592B]">
+            ({feedback.filter((f) => !f.resolved).length})
+          </span>
+        )}
+      </button>
 
       {toast && (
         <div

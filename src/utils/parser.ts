@@ -273,35 +273,132 @@ function parseDelimitedLine(line: string, delimiter: string): string[] {
   return result;
 }
 
-function detectDelimiter(lines: string[]): string | null {
-  const sample = lines.slice(0, 5);
-  const candidates = ['|', '\t', ';', ','];
-  let best: { delim: string; score: number } | null = null;
+function detectStrictTableDelimiter(lines: string[]): string | null {
+  // Only treat text as a structured table if MOST lines (>= 60%) share a delimiter
+  // This prevents a single Vietnamese comma inside a meaning from wrecking an entire OCR import.
+  const candidates = ['|', '\t', ';'];
+  const sample = lines.slice(0, Math.min(20, lines.length));
+  if (sample.length === 0) return null;
 
   for (const delim of candidates) {
-    const counts = sample.map((l) => parseDelimitedLine(l, delim).length);
-    const maxCount = Math.max(...counts, 0);
-    if (maxCount >= 2) {
-      const avgCount = counts.reduce((a, b) => a + b, 0) / counts.length;
-      const score = delim === '|' ? avgCount * 1.3 : delim === '\t' ? avgCount * 1.2 : avgCount;
-      if (!best || score > best.score) {
-        best = { delim, score };
+    const matched = sample.filter((l) => parseDelimitedLine(l, delim).length >= 2).length;
+    if (matched / sample.length >= 0.6) {
+      return delim;
+    }
+  }
+
+  // Only treat comma as CSV delimiter if the first row looks like a CSV header OR >= 80% of lines have consistent commas
+  const commaCounts = sample.map((l) => parseDelimitedLine(l, ',').length);
+  const commaMatched = commaCounts.filter((c) => c >= 2).length;
+  const firstRowHeaders = parseDelimitedLine(sample[0], ',').map(mapHeaderToField);
+  const isCsvHeader =
+    firstRowHeaders.includes('word') && firstRowHeaders.includes('meaningVi');
+  if (isCsvHeader || (sample.length >= 3 && commaMatched / sample.length >= 0.85)) {
+    const uniqueCounts = new Set(commaCounts.filter((c) => c >= 2));
+    if (uniqueCounts.size <= 2) {
+      return ',';
+    }
+  }
+
+  return null;
+}
+
+function stripLeadingBullet(line: string): string {
+  return line.replace(/^\s*(?:\d+[.)\s]\s*|[-*•▪◦‣]\s+)/, '').trim();
+}
+
+function hasVietnameseDiacritics(str: string): boolean {
+  return /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/.test(
+    str
+  );
+}
+
+const POS_REGEX =
+  /^(n\.?|v\.?|adj\.?|adv\.?|prep\.?|conj\.?|pron\.?|phr\.?\s*v\.?|phrase|idiom|n\/v|v\/n|n,\s*v|v,\s*n)$/i;
+
+function tryParseOcrVocabLine(line: string): Partial<Record<FieldKey, string>> | null {
+  const cleaned = stripLeadingBullet(line);
+  if (!cleaned) return null;
+
+  // 0. Per-line pipe / tab / semicolon / arrow / equals
+  for (const sep of ['|', '\t', '→', '->', '=>', ' = ']) {
+    if (cleaned.includes(sep)) {
+      const parts = cleaned
+        .split(sep)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        if (parts.length === 2) {
+          return { word: parts[0], meaningVi: parts[1] };
+        }
+        if (parts.length === 3 || parts.length === 4) {
+          return {
+            word: parts[0],
+            partOfSpeech: parts[1],
+            meaningVi: parts[2],
+            exampleEn: parts[3],
+          };
+        }
+        return {
+          unitTitle: parts[0],
+          word: parts[1],
+          partOfSpeech: parts[2],
+          ipa: parts[3],
+          meaningVi: parts[4],
+          exampleEn: parts[5],
+          exampleVi: parts[6],
+          definitionEn: parts[7],
+          nuance: parts[8],
+          collocations: parts[9],
+          tipVi: parts[10],
+          imageUrl: parts[11],
+        };
       }
     }
   }
 
-  return best?.delim ?? null;
-}
+  // 1. "word: meaning" or "word - meaning" / "word – meaning" / "word — meaning"
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx > 0 && colonIdx < cleaned.length - 1) {
+    const left = cleaned.slice(0, colonIdx).trim();
+    const right = cleaned.slice(colonIdx + 1).trim();
+    // Skip URLs or "Unit 1: ..." headers
+    if (!/^https?$/i.test(left) && !/^(unit|lesson|chủ đề|bài)\s*\d+/i.test(left) && left.length <= 50) {
+      // Check if left contains "(pos)" or "/ipa/"
+      const leftParen = left.match(/^([A-Za-z][A-Za-z\s'-]{0,35}?)\s*\(([^)]{1,18})\)\s*(\/[^/]+\/)?$/);
+      if (leftParen) {
+        return {
+          word: leftParen[1].trim(),
+          partOfSpeech: leftParen[2].trim(),
+          ipa: leftParen[3]?.trim() || '—',
+          meaningVi: right,
+        };
+      }
+      return { word: left, meaningVi: right };
+    }
+  }
 
-function stripLeadingBullet(line: string): string {
-  return line.replace(/^\s*(?:\d+[.)]\s*|[-*•▪◦]\s+)/, '').trim();
-}
+  const dashMatch = cleaned.match(/\s+[-–—]\s+/);
+  if (dashMatch && dashMatch.index !== undefined) {
+    const left = cleaned.slice(0, dashMatch.index).trim();
+    const right = cleaned.slice(dashMatch.index + dashMatch[0].length).trim();
+    if (left && right && left.length <= 55) {
+      const leftParen = left.match(/^([A-Za-z][A-Za-z\s'-]{0,35}?)\s*\(([^)]{1,18})\)\s*(\/[^/]+\/)?$/);
+      if (leftParen) {
+        return {
+          word: leftParen[1].trim(),
+          partOfSpeech: leftParen[2].trim(),
+          ipa: leftParen[3]?.trim() || '—',
+          meaningVi: right,
+        };
+      }
+      return { word: left, meaningVi: right };
+    }
+  }
 
-function tryParseOcrVocabLine(line: string): Partial<Record<FieldKey, string>> | null {
-  const cleaned = stripLeadingBullet(line);
-  // Pattern 1: "word (v.) /ipa/ meaning" or "word (n) meaning"
+  // 2. "word (v.) /ipa/ meaning" or "word (n) meaning"
   const parenMatch = cleaned.match(
-    /^([A-Za-z][A-Za-z\s'-]{0,35}?)\s*\(([^)]{1,15})\)\s*(\/[^/]+\/)?\s*(?:[-–—:]\s*)?(.+)$/
+    /^([A-Za-z][A-Za-z\s'-]{0,38}?)\s*\(([^)]{1,18})\)\s*(\/[^/]+\/)?\s*(?:[-–—:=]\s*)?(.+)$/
   );
   if (parenMatch) {
     return {
@@ -312,9 +409,9 @@ function tryParseOcrVocabLine(line: string): Partial<Record<FieldKey, string>> |
     };
   }
 
-  // Pattern 2: "word /ipa/ meaning"
+  // 3. "word /ipa/ meaning"
   const ipaMatch = cleaned.match(
-    /^([A-Za-z][A-Za-z\s'-]{0,35}?)\s+(\/[^/]+\/)\s*(?:[-–—:]\s*)?(.+)$/
+    /^([A-Za-z][A-Za-z\s'-]{0,38}?)\s+(\/[^/]+\/)\s*(?:[-–—:=]\s*)?(.+)$/
   );
   if (ipaMatch) {
     return {
@@ -324,81 +421,103 @@ function tryParseOcrVocabLine(line: string): Partial<Record<FieldKey, string>> |
     };
   }
 
-  // Pattern 3: multi-space columns (common OCR output from tables)
+  // 4. Multi-space columns (common OCR output from tables)
   const spaceCols = cleaned.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
   if (spaceCols.length >= 2) {
     if (spaceCols.length === 2) {
       return { word: spaceCols[0], meaningVi: spaceCols[1] };
     }
+    if (POS_REGEX.test(spaceCols[1])) {
+      return {
+        word: spaceCols[0],
+        partOfSpeech: spaceCols[1],
+        meaningVi: spaceCols.slice(2).join(' '),
+      };
+    }
     return {
       word: spaceCols[0],
-      partOfSpeech: spaceCols[1],
-      meaningVi: spaceCols.slice(2).join(' '),
+      meaningVi: spaceCols.slice(1).join(' '),
     };
+  }
+
+  // 5. "word v. nghĩa tiếng Việt" (single spaces, no parens)
+  const tokens = cleaned.split(/\s+/);
+  if (tokens.length >= 3) {
+    for (let i = 1; i <= Math.min(3, tokens.length - 2); i++) {
+      if (POS_REGEX.test(tokens[i])) {
+        const w = tokens.slice(0, i).join(' ').trim();
+        const m = tokens.slice(i + 1).join(' ').trim();
+        if (/^[A-Za-z]/.test(w) && m) {
+          return { word: w, partOfSpeech: tokens[i], meaningVi: m };
+        }
+      }
+    }
+  }
+
+  // 6. Smart English-to-Vietnamese boundary: "analyze phân tích chi tiết"
+  if (tokens.length >= 2 && /^[A-Za-z][A-Za-z'-]*$/.test(tokens[0])) {
+    const firstViIdx = tokens.findIndex((t, idx) => idx > 0 && hasVietnameseDiacritics(t));
+    if (firstViIdx >= 1 && firstViIdx <= 4) {
+      const englishPart = tokens.slice(0, firstViIdx).join(' ');
+      const vietPart = tokens.slice(firstViIdx).join(' ');
+      if (/^[A-Za-z\s'-]+$/.test(englishPart) && vietPart.length >= 2) {
+        return { word: englishPart.trim(), meaningVi: vietPart.trim() };
+      }
+    }
+  }
+
+  // 7. Compact "word-meaning" without spaces around dash (only when word is letters and dash is after word)
+  const tightDash = cleaned.match(/^([A-Za-z][A-Za-z\s'-]{1,30})[-–—](.+)$/);
+  if (tightDash && hasVietnameseDiacritics(tightDash[2])) {
+    return { word: tightDash[1].trim(), meaningVi: tightDash[2].trim() };
   }
 
   return null;
 }
 
 export function parseTextVocab(rawText: string, defaultUnitTitle = 'Bộ từ tự nhập'): ParseResult {
-  const lines = rawText
+  const rawLines = rawText
     .split(/\r?\n/)
-    .map((l) => stripLeadingBullet(l.trim()))
+    .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith('#'));
 
-  if (lines.length === 0) {
+  if (rawLines.length === 0) {
     return { items: [], errors: [] };
   }
 
-  const delimiter = detectDelimiter(lines);
-  if (delimiter) {
-    const rows = lines.map((line) => parseDelimitedLine(line, delimiter));
+  // If the text is clearly a consistent structured table (|, tab, ;, or clean CSV), use row/header parser
+  const tableDelimiter = detectStrictTableDelimiter(rawLines);
+  if (tableDelimiter) {
+    const rows = rawLines.map((line) => parseDelimitedLine(line, tableDelimiter));
     return parseRowsToVocab(rows, defaultUnitTitle);
   }
 
-  // Fallback for "word: meaning", "word - meaning", and textbook/OCR formats
+  // Otherwise parse each line smartly (handles mixed OCR screenshots, textbook lines, bullet lists)
   const items: VocabItem[] = [];
   const errors: string[] = [];
+  let currentUnit = defaultUnitTitle;
 
-  lines.forEach((line, index) => {
-    const colonIdx = line.indexOf(':');
-    const dashMatch = line.match(/\s[-–—]\s/);
-    if (colonIdx > 0) {
-      const built = buildVocabItem(
-        { word: line.slice(0, colonIdx).trim(), meaningVi: line.slice(colonIdx + 1).trim() },
-        defaultUnitTitle,
-        index
-      );
+  rawLines.forEach((rawLine, index) => {
+    const line = stripLeadingBullet(rawLine);
+    if (!line) return;
+
+    // Detect Unit heading lines inside OCR text (e.g., "Unit 2: Travel" or "Chủ đề: Công việc")
+    if (/^(unit|lesson|chủ đề|chu de|bài)\s*\d*\s*[:\-–—]/i.test(line) && line.length <= 60) {
+      currentUnit = line;
+      return;
+    }
+
+    const ocrFields = tryParseOcrVocabLine(line);
+    if (ocrFields) {
+      const built = buildVocabItem(ocrFields, currentUnit, index);
       if (built) {
         items.push(built);
         return;
-      }
-    } else if (dashMatch && dashMatch.index !== undefined) {
-      const built = buildVocabItem(
-        {
-          word: line.slice(0, dashMatch.index).trim(),
-          meaningVi: line.slice(dashMatch.index + dashMatch[0].length).trim(),
-        },
-        defaultUnitTitle,
-        index
-      );
-      if (built) {
-        items.push(built);
-        return;
-      }
-    } else {
-      const ocrFields = tryParseOcrVocabLine(line);
-      if (ocrFields) {
-        const built = buildVocabItem(ocrFields, defaultUnitTitle, index);
-        if (built) {
-          items.push(built);
-          return;
-        }
       }
     }
 
     errors.push(
-      `Dòng ${index + 1}: Chưa tách được từ & nghĩa — thử thêm dấu | hoặc - ở giữa. ("${line.slice(0, 42)}")`
+      `Dòng ${index + 1}: Chưa tách được từ & nghĩa — thử thêm dấu | hoặc - ở giữa. ("${line.slice(0, 44)}")`
     );
   });
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MessageSquarePlus } from 'lucide-react';
+import { MessageSquare } from 'lucide-react';
 import { FeedbackDrawer } from './components/FeedbackDrawer';
 import { Header } from './components/Header';
 import { HistoryModal } from './components/HistoryModal';
@@ -12,8 +12,6 @@ import { SAMPLE_VOCAB } from './data/sampleVocab';
 import {
   AppView,
   AttemptRecord,
-  FeedbackCategory,
-  FeedbackEntry,
   MissedWordRecord,
   PracticeQuestionState,
   QuizMode,
@@ -23,13 +21,12 @@ import {
   VocabItem,
   VoiceAccent,
 } from './types/vocab';
+import { FontScale } from './utils/assistant';
 import { generateQuizQuestions } from './utils/quizGenerator';
 import { stopSpeech } from './utils/speech';
 import {
-  loadFeedback,
   loadHistory,
   loadVocabDeck,
-  saveFeedback,
   saveHistory,
   saveVocabDeck,
 } from './utils/storage';
@@ -78,8 +75,16 @@ export default function App() {
   const [examAnswers, setExamAnswers] = useState<Record<string, string>>({});
   const [lastRecord, setLastRecord] = useState<AttemptRecord | null>(null);
 
-  // Modals & toast
-  const [feedback, setFeedback] = useState<FeedbackEntry[]>(() => loadFeedback());
+  // Modals, font scale & toast
+  const [fontScale, setFontScale] = useState<FontScale>(() => {
+    try {
+      const saved = localStorage.getItem('vocab_lab_font_scale_v1');
+      if (saved === 'large' || saved === 'xlarge') return saved;
+    } catch {
+      // Ignore
+    }
+    return 'normal';
+  });
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
@@ -102,10 +107,16 @@ export default function App() {
     saveHistory(history);
   }, [history]);
 
-  // Persist feedback notes
+  // Apply & persist font scale
   useEffect(() => {
-    saveFeedback(feedback);
-  }, [feedback]);
+    const px = fontScale === 'xlarge' ? '18.5px' : fontScale === 'large' ? '17px' : '16px';
+    document.documentElement.style.fontSize = px;
+    try {
+      localStorage.setItem('vocab_lab_font_scale_v1', fontScale);
+    } catch {
+      // Ignore
+    }
+  }, [fontScale]);
 
   // Keep selectedUnitIds synced if units are deleted/replaced
   useEffect(() => {
@@ -475,6 +486,7 @@ export default function App() {
 
       <FeedbackDrawer
         open={showFeedback}
+        accent={accent}
         contextLabel={
           view === 'home'
             ? 'Trang chủ — Chọn phạm vi'
@@ -486,51 +498,102 @@ export default function App() {
             ? `Câu ${currentIndex + 1}/${questions.length} (${quizMode === 'practice' ? 'Luyện tập' : 'Kiểm tra'} · ${questions[currentIndex].unitTitle})`
             : 'Bài tập trắc nghiệm'
         }
-        entries={feedback}
+        assistantContext={{
+          vocab,
+          view,
+          quizMode,
+          currentQuestion: view === 'quiz' ? questions[currentIndex] : undefined,
+          accent,
+          fontScale,
+          onSetFontScale: (scale) => {
+            setFontScale(scale);
+            notify(
+              scale === 'normal'
+                ? 'Đã đưa cỡ chữ về mặc định.'
+                : `Đã tăng cỡ chữ (${scale === 'large' ? 'Lớn' : 'Rất lớn'}).`
+            );
+          },
+          onSetAccent: (next) => {
+            setAccent(next);
+            notify(`Đã đổi giọng đọc sang ${next}.`);
+          },
+          onAddWord: (word, meaningVi, pos = 'từ') => {
+            const newItem: VocabItem = {
+              id: `quick-${Date.now()}`,
+              unitId: 'bo-tu-tu-nhap',
+              unitTitle: 'Bộ từ tự nhập',
+              unitScope: 'Thêm nhanh qua Trợ lý',
+              word,
+              partOfSpeech: pos,
+              ipa: '—',
+              meaningVi,
+              exampleEn: `Please practice using "${word}" accurately in context.`,
+              exampleVi: `Hãy luyện dùng từ "${word}" (${meaningVi}) chính xác trong ngữ cảnh.`,
+              definitionEn: `English term corresponding to "${meaningVi}".`,
+              tipVi: `Ghi nhớ nghĩa cốt lõi của "${word}": ${meaningVi}.`,
+            };
+            setVocab((prev) => [...prev, newItem]);
+            setSelectedUnitIds((prev) =>
+              prev.includes('bo-tu-tu-nhap') ? prev : [...prev, 'bo-tu-tu-nhap']
+            );
+            notify(`Đã thêm "${word}" vào bộ từ.`);
+          },
+          onUpdateWordMeaning: (word, newMeaning) => {
+            const lower = word.toLowerCase();
+            let found = false;
+            setVocab((prev) =>
+              prev.map((item) => {
+                if (item.word.toLowerCase() === lower) {
+                  found = true;
+                  return { ...item, meaningVi: newMeaning };
+                }
+                return item;
+              })
+            );
+            if (found) notify(`Đã sửa nghĩa của "${word}".`);
+            return found;
+          },
+          onDeleteWordByName: (word) => {
+            const lower = word.toLowerCase();
+            let removed = false;
+            setVocab((prev) => {
+              const target = prev.find((i) => i.word.toLowerCase() === lower);
+              if (!target || prev.length <= 1) return prev;
+              removed = true;
+              return prev.filter((i) => i.id !== target.id);
+            });
+            if (removed) notify(`Đã xóa từ "${word}".`);
+            return removed;
+          },
+          onOpenImport: () => {
+            setShowFeedback(false);
+            setShowImport(true);
+          },
+          onNavigate: (next) => {
+            stopSpeech();
+            setView(next);
+            setShowFeedback(false);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          },
+          onStartQuiz: (mode) => {
+            setShowFeedback(false);
+            startQuiz(mode);
+          },
+          onResetSample: handleResetSample,
+          onClearHistory: handleClearHistory,
+        }}
         onClose={() => setShowFeedback(false)}
-        onAdd={(category: FeedbackCategory, content: string, contextLabel: string) => {
-          const entry: FeedbackEntry = {
-            id: `fb-${Date.now()}`,
-            category,
-            contextLabel,
-            content,
-            timestamp: new Date().toISOString(),
-            resolved: false,
-          };
-          setFeedback((prev) => [entry, ...prev]);
-          notify('Đã lưu ghi chú yêu cầu / thắc mắc.');
-        }}
-        onToggleResolved={(id) =>
-          setFeedback((prev) =>
-            prev.map((item) =>
-              item.id === id ? { ...item, resolved: !item.resolved } : item
-            )
-          )
-        }
-        onDelete={(id) => {
-          setFeedback((prev) => prev.filter((item) => item.id !== id));
-          notify('Đã xóa ghi chú.');
-        }}
-        onClearAll={() => {
-          setFeedback([]);
-          notify('Đã xóa toàn bộ ghi chú góp ý.');
-        }}
       />
 
-      {/* Compact Floating Feedback Trigger */}
+      {/* Compact Floating Assistant Trigger */}
       <button
         type="button"
         onClick={() => setShowFeedback(true)}
         className="fixed right-4 bottom-4 z-40 inline-flex h-11 items-center gap-2 rounded-2xl border border-[#D4DFE1] bg-white px-4 text-xs font-semibold text-[#1E2F33] shadow-[0_6px_20px_rgba(20,32,34,0.12)] transition-all hover:-translate-y-0.5 hover:border-[#0F766E] hover:text-[#0F766E] sm:right-6 sm:bottom-6 sm:text-sm"
-        aria-label="Mở khung góp ý và thắc mắc"
+        aria-label="Mở trợ lý và tự chỉnh ngay trên web"
       >
-        <MessageSquarePlus className="h-4 w-4 text-[#0F766E]" />
-        <span className="whitespace-nowrap">Góp ý & Thắc mắc</span>
-        {feedback.filter((f) => !f.resolved).length > 0 && (
-          <span className="tabular-nums text-[#C2592B]">
-            ({feedback.filter((f) => !f.resolved).length})
-          </span>
-        )}
+        <MessageSquare className="h-4 w-4 text-[#0F766E]" />
+        <span className="whitespace-nowrap">Trợ lý & Hỏi đáp</span>
       </button>
 
       {toast && (
